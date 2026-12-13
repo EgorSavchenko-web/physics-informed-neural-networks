@@ -1,0 +1,720 @@
+\documentclass[10pt,conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{../figures/}}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\newcommand{\clsA}{\textbf{A}}
+\newcommand{\clsB}{\textbf{B}}
+\newcommand{\clsC}{\textbf{C}}
+\newcommand{\clsD}{\textbf{D}}
+\newcommand{\clsE}{\textbf{E}}
+\newcommand{\clsF}{\textbf{F}}
+
+\begin{document}
+
+\title{Physics-Informed Neural Networks:\\
+A Literature Review with Reproducible Experiments}
+
+\author{\IEEEauthorblockN{Egor Savchenko}
+\IEEEauthorblockA{\textit{, Data Science and Artificial Intelligence}\\
+\textit{Innopolis University}\\
+Innopolis, Russia}}
+
+\maketitle
+
+\begin{abstract}
+Physics-informed neural networks (PINNs) are usually introduced as a single method:
+a neural network trained to make the residual of a partial differential equation
+(PDE) vanish at a set of collocation points. This review argues that the term now
+denotes a \emph{family} of methods that differ in one structural respect---where
+the physical knowledge is injected---and that this choice, rather than the network
+or the optimiser, determines both the failure modes and the regime of usefulness.
+We organise the literature along six such entry points: the loss, the architecture,
+the training procedure, the domain decomposition, the solver loop, and the operator
+being learned. Each claim is accompanied by a reproducible JAX experiment. We show
+that hard constraints improve a damped-oscillator PINN by three orders of magnitude,
+that the same technique gives \emph{no} benefit on the canonical convection failure
+case where spectral bias and temporal causality are the real obstacles, and that
+across five variants the training loss is not monotonically related to the true
+error---a direct illustration of the 2026 re-reading of PINN failure modes as
+overfitting to collocation points. We then examine operator learning (DeepONet and
+FNO) against a deliberately \emph{fair} classical baseline, and close with a case
+study of a differentiable reaction--diffusion wildfire model in which a convolutional
+network supplies spatially varying PDE coefficients and gradients are propagated
+through the solver. The case study recovers a hidden reaction-rate field at
+correlation $0.90$ from burn scars alone, but also exposes a structural
+non-identifiability in which granting the model more physical freedom \emph{improves}
+the observable fit while the recovered parameters become meaningless---a caution that
+applies to any system claiming physically interpretable latent parameters.
+\end{abstract}
+
+\begin{IEEEkeywords}
+physics-informed neural networks, scientific machine learning, neural operators,
+differentiable physics, inverse problems, JAX
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+\subsection{Three regimes}
+
+Every modelling problem sits somewhere on a plane spanned by how much \emph{data}
+and how much \emph{physical knowledge} is available \cite{karniadakis2021}.
+
+\begin{itemize}
+\item \textbf{Physics known, data absent.} A classical numerical solver is the
+correct tool. It comes with convergence theory, error bounds and seventy years of
+engineering. Nothing in this review is an argument against it.
+\item \textbf{Data abundant, physics absent.} Standard supervised learning applies.
+\item \textbf{Both partial.} The physics is known only up to a few parameters or
+closure terms; the data is sparse, noisy and irregularly sampled. This intermediate
+regime is where physics-informed machine learning belongs, and it is a large regime:
+it contains most of geoscience, most of biomedical modelling and most of the
+industrial problems in which a simulator exists but is mis-calibrated.
+\end{itemize}
+
+\subsection{The core mechanism}
+
+The mechanism that makes it possible is old \cite{lagaris1998} and simple. A neural
+network $u_\theta$ is a closed-form, infinitely differentiable function of its
+inputs. Therefore, for a differential operator $\mathcal{N}$, the residual
+$\mathcal{N}[u_\theta](x,t)$ can be evaluated \emph{exactly} at any point by
+automatic differentiation---no mesh, no stencil, no time-stepping scheme. Raissi et
+al.\ \cite{raissi2019} turned this into a training objective,
+\begin{equation}
+\mathcal{L}(\theta)=\underbrace{\frac{1}{N_r}\sum_{i}\big|\mathcal{N}[u_\theta](x_i,t_i)\big|^2}_{\mathcal{L}_r}
++\lambda_b\mathcal{L}_b+\lambda_0\mathcal{L}_0+\lambda_d\mathcal{L}_d,
+\label{eq:pinnloss}
+\end{equation}
+where $\mathcal{L}_b,\mathcal{L}_0,\mathcal{L}_d$ penalise boundary, initial and
+observed-data mismatch. The points $(x_i,t_i)$ carry no labels: the supervision is
+the equation itself.
+
+Two properties of \eqref{eq:pinnloss} deserve emphasis, because almost everything
+that follows is a consequence of one of them.
+
+\begin{enumerate}
+\item \textbf{The constraints are soft.} The PDE is not enforced; it is
+\emph{penalised}, at finitely many points, in competition with the other terms. The
+weights $\lambda_\bullet$ are free parameters of the method with no canonical value.
+\item \textbf{Parameters of the operator can be trained like any other parameter.}
+If $\mathcal{N}$ depends on an unknown $\kappa$, adding $\kappa$ to the parameter
+tree turns \eqref{eq:pinnloss} into an inverse-problem solver at no extra
+conceptual cost. This is the single most valuable property PINNs have.
+\end{enumerate}
+
+\subsection{Scope and contribution}
+
+The PINN literature is now large enough that survey papers themselves need surveys
+\cite{cuomo2022,karniadakis2021}. This review is therefore not exhaustive: it is a
+\emph{narrative} review of a domain, organised along a single axis rather than
+enumerating methods. Its aim is to give a seminar audience a \emph{structural} map plus
+enough honest empirical evidence to calibrate expectations. Concretely, we contribute:
+
+\begin{itemize}
+\item a taxonomy by \emph{where the physics enters} (Section~\ref{sec:taxonomy}),
+which cuts across the usual method-by-method listing and makes otherwise
+unrelated-looking systems comparable;
+\item reproducible JAX experiments for each major class, with all code released as
+three annotated notebooks;
+\item a deliberately unflattering empirical section (Sections~\ref{sec:failure}
+and~\ref{sec:reality}) on when PINNs fail and when they should not be used;
+\item a case study (Section~\ref{sec:wildfire}) of a differentiable wildfire model,
+contrasted with a published PINN attacking the same physics from the opposite
+direction, including a negative result on parameter identifiability.
+\end{itemize}
+
+\section{Foundations}
+
+\subsection{Forward and inverse problems}
+
+In the \emph{forward} problem the operator is fully specified and $u$ is sought.
+Here the PINN competes directly with numerical analysis, and Section~\ref{sec:reality}
+reports how that competition goes.
+
+In the \emph{inverse} problem some coefficient $\kappa$, source term or boundary
+condition is unknown, and sparse observations of $u$ are available. A classical
+solver answers this only inside an outer optimisation loop: guess $\kappa$, solve,
+compare, adjust, re-solve. A PINN answers it in one optimisation, because the
+residual term acts as a structural prior that regularises $u_\theta$ everywhere the
+data is silent. Our first experiment (Section~\ref{sec:exp-inverse}) recovers a
+diffusivity from sixty noisy readings starting an order of magnitude away from the
+truth.
+
+\subsection{Automatic differentiation is the whole trick---and the whole cost}
+
+Evaluating $\mathcal{L}_r$ for a second-order operator requires second derivatives
+of the network with respect to its inputs, at every collocation point, at every
+iteration. In JAX \cite{jax2018} this is a composition of \texttt{jax.grad} applied
+to a scalar-output function and vectorised with \texttt{jax.vmap}:
+
+\begin{center}
+\texttt{u\_xx = jax.grad(jax.grad(u, argnums=1), argnums=1)}
+\end{center}
+
+The cost of this is the reason PINNs are expensive relative to a finite-difference
+stencil, which obtains the same quantity from three function values. It is also the
+reason JAX is the natural host for this line of work: \texttt{grad}, \texttt{jacfwd},
+\texttt{hessian}, \texttt{vmap} and \texttt{jit} compose, so the residual, the
+batching over collocation points and the compilation to a single fused kernel are
+three independent lines of code rather than a framework.
+
+\section{A taxonomy by point of entry}
+\label{sec:taxonomy}
+
+Table~\ref{tab:taxonomy} is the organising device of this review. Two systems in the
+same row share failure modes and deployment constraints even when they look
+unrelated; two systems in different rows are not variants of each other, even when
+both are called ``physics-informed''.
+
+\begin{table}[t]
+\caption{Where the physics enters}
+\label{tab:taxonomy}
+\centering
+\footnotesize
+\begin{tabular}{@{}clp{3.6cm}@{}}
+\toprule
+& \textbf{Entry point} & \textbf{Representative methods} \\
+\midrule
+\clsA & the \textbf{loss} & vanilla PINN \cite{raissi2019}, variational/weak-form
+PINN, physics-informed DeepONet \cite{wang2021pideeponet} \\[2pt]
+\clsB & the \textbf{architecture} & boundary-enforcing ansatz \cite{sun2020hardconstraint},
+Fourier features \cite{tancik2020fourier}, PirateNets \cite{wang2024piratenets},
+Hamiltonian networks \cite{greydanus2019hnn} \\[2pt]
+\clsC & the \textbf{training procedure} & gradient-norm and NTK loss balancing
+\cite{wang2021gradient,wang2022ntk}, self-adaptive weights \cite{mcclenny2023sapinn},
+causal weighting \cite{wang2024causality}, adaptive sampling \cite{gao2023fias} \\[2pt]
+\clsD & the \textbf{decomposition} & cPINN / XPINN \cite{jagtap2020cpinn,jagtap2020xpinn},
+FBPINN \cite{moseley2023fbpinn}, separable PINN \cite{cho2023spinn} \\[2pt]
+\clsE & the \textbf{solver loop} & solver-in-the-loop \cite{um2020solver}; network-supplied
+PDE coefficients $+$ differentiable solver (Section~\ref{sec:wildfire}) \\[2pt]
+\clsF & the \textbf{operator} & DeepONet \cite{lu2021deeponet}, FNO \cite{li2021fno} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Class A --- physics in the loss}
+The canonical PINN. Maximum flexibility: any operator that automatic
+differentiation can evaluate can be penalised, on any geometry, with no mesh. The
+price is that nothing is guaranteed---not the boundary conditions, not conservation,
+not the equation itself.
+
+\subsection{Class B --- physics in the architecture}
+Instead of penalising a constraint, make it unsatisfiable to violate. A Dirichlet
+condition $u=g$ on $\partial\Omega$ becomes
+$u_\theta(x)=g(x)+d(x)N_\theta(x)$ with $d$ vanishing on the boundary
+\cite{sun2020hardconstraint}; periodicity in $x$ becomes an input embedding
+$(\sin x,\cos x)$; an initial condition becomes $u_\theta = u_0 + tN_\theta$.
+Related but distinct are architectural choices that fix an \emph{approximation}
+pathology rather than a constraint: Fourier feature embeddings against spectral bias
+\cite{tancik2020fourier}, and PirateNets \cite{wang2024piratenets}, whose adaptive
+residual connections and physics-informed initialisation make deep PINNs trainable
+at all. Section~\ref{sec:exp-hard} shows a three-orders-of-magnitude gain from
+class-\clsB{} constraint handling---and Section~\ref{sec:failure} shows the same
+technique giving nothing on a different problem.
+
+\subsection{Class C --- physics in the training procedure}
+The weights $\lambda_\bullet$ of \eqref{eq:pinnloss} are the method's soft
+underbelly. Wang et al.\ \cite{wang2021gradient} showed that the gradients of the
+residual and boundary terms can differ by orders of magnitude and proposed balancing
+them by gradient norm; \cite{wang2022ntk} gave the neural-tangent-kernel account of
+\emph{why}; \cite{mcclenny2023sapinn} made the weights themselves trainable through
+a min--max formulation. A structurally different idea is causal weighting
+\cite{wang2024causality}: \eqref{eq:pinnloss} treats all times symmetrically, whereas
+an evolution equation is causal, so residuals at later times are gated behind the
+convergence of earlier ones,
+\begin{equation}
+w_i=\exp\Big(-\varepsilon\sum_{j<i}\mathcal{L}_r(t_j)\Big),\qquad
+\mathcal{L}_r=\frac{1}{M}\sum_i w_i\,\mathcal{L}_r(t_i).
+\label{eq:causal}
+\end{equation}
+Finally, \emph{where} the residual is sampled matters as much as how it is weighted;
+failure-informed adaptive sampling \cite{gao2023fias} moves collocation points to
+where the residual is large.
+
+\subsection{Class D --- physics in the decomposition}
+A single network must represent the solution on the whole domain, which is a poor
+fit for multi-scale or large domains. cPINN and XPINN
+\cite{jagtap2020cpinn,jagtap2020xpinn} assign a subnetwork per subdomain and couple
+them through interface residuals, recovering both parallelism and locality; FBPINNs
+\cite{moseley2023fbpinn} use overlapping windows with a partition of unity. A
+different axis of the same idea is separable PINNs \cite{cho2023spinn}, which
+represent $u(x_1,\dots,x_d)$ as a sum of products of per-axis networks, reducing the
+collocation cost from $\mathcal{O}(N^d)$ to $\mathcal{O}(Nd)$ and making genuinely
+high-dimensional problems reachable.
+
+\subsection{Class E --- physics in the solver loop}
+Keep a real numerical solver and make it differentiable; let the network supply what
+the solver does not know. Um et al.\ \cite{um2020solver} train a correction network
+\emph{inside} the solver loop so that it learns to compensate the solver's own
+discretisation error over a rollout, which is strictly stronger than learning from
+single-step data. A second pattern---the one our case study follows---is to let a
+network predict the \emph{coefficient fields} of a PDE and back-propagate through the
+whole time integration. The PDE then holds exactly, by construction of the
+discretisation, and the learned object is physically interpretable by design---if it
+is identifiable, a caveat Section~\ref{sec:identifiability} takes seriously.
+
+\subsection{Class F --- learning the operator}
+Classes \clsA--\clsE{} fit one instance. Neural operators fit the solution
+\emph{map}. DeepONet \cite{lu2021deeponet} factorises
+$\mathcal{G}_\theta(a)(x)\approx\sum_k b_k(a)\tau_k(x)$ into a branch network reading
+the input function at fixed sensors and a trunk network reading the query point,
+which makes the output evaluable at arbitrary $x$. FNO \cite{li2021fno} instead
+parameterises a global convolution by its lowest Fourier modes,
+$v\mapsto\phi(Wv+\mathcal{F}^{-1}[R_\phi\cdot\mathcal{F}v])$, which is
+discretisation-invariant but tied to a uniform grid. The two are complementary
+rather than competing \cite{lu2022fair}, and either can be made physics-informed by
+adding the residual of the predicted output to the loss \cite{wang2021pideeponet},
+removing the need for solver-generated labels.
+
+\section{Why PINNs fail, and what repairs them}
+\label{sec:failure}
+
+\subsection{Experiment 1: constraint handling}
+\label{sec:exp-hard}
+
+Consider the damped oscillator $\ddot u+\mu\dot u+ku=0$, $u(0)=1$, $\dot u(0)=0$,
+with $d=2$, $\omega_0=8$, on $t\in[0,1]$. Two identical networks
+($3\times 64$, $\tanh$), the same optimiser and the same $8{,}000$ iterations differ
+only in how the initial conditions are imposed: as a penalty
+($\lambda_{\mathrm{ic}}=10^2$), or through the ansatz $u_\theta=1+t^2N_\theta(t)$,
+for which both conditions hold identically. The soft version reaches a relative
+$L_2$ error of $2.4\times10^{-1}$; the hard version reaches
+$6.8\times10^{-4}$---\emph{three orders of magnitude}, for a one-line change and no
+extra cost (Fig.~\ref{fig:osc}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{nb1_oscillator.png}
+\caption{Soft versus hard initial conditions on the damped oscillator, at identical
+cost. Imposing the constraint through the ansatz removes a loss term, a weight to
+tune, and three orders of magnitude of error.}
+\label{fig:osc}
+\end{figure}
+
+\subsection{Experiment 2: the forward problem is not the selling point}
+
+For the heat equation $u_t=\kappa u_{xx}$ with a two-mode initial condition and
+$\kappa=0.05$, a $3\times 32$ PINN with $2{,}000$ collocation points reaches a
+relative $L_2$ error of $1.5\times10^{-3}$ over the whole space--time domain in
+about $30$\,s of CPU time (Fig.~\ref{fig:heatfwd}). This is a correct solution and
+an unimpressive one: a Crank--Nicolson scheme reaches the same accuracy in
+milliseconds and comes with an error bound. Note also that the residual is not
+uniformly small---it concentrates near $t=0$, where the fast-decaying mode lives.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{nb1_heat_forward.png}
+\caption{Forward solution of the 1D heat equation. The residual (bottom left) is
+structured, not uniform; the three loss terms (bottom right) plateau at different
+levels.}
+\label{fig:heatfwd}
+\end{figure}
+
+\subsection{Experiment 3: the inverse problem is}
+\label{sec:exp-inverse}
+
+We now hide $\kappa$, delete the initial and boundary conditions entirely, and
+supply sixty noisy point observations. Adding $\log\kappa$ to the parameter tree---a
+one-line change---recovers $\kappa$ to about $2\%$ from an initialisation ten times
+too large, and $10\%$ observation noise barely moves the estimate
+(Fig.~\ref{fig:heatinv}, centre).
+
+The same figure carries the warning. The right-hand panel repeats the run with four
+values of the single weight $\lambda_r$: the error in $\kappa$ moves from $1.9\%$ at
+$\lambda_r=10$ to $335\%$ at $\lambda_r=100$. Nothing in the method indicates which
+weight to choose. This is exactly the pathology that motivates class \clsC.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{nb1_heat_inverse.png}
+\caption{Inverse problem. Left: all the data. Centre: $\kappa$ converges from a
+$10\times$ wrong initialisation, essentially independently of noise up to $10\%$.
+Right: two decades of one hand-chosen loss weight move the answer by a factor
+of~170.}
+\label{fig:heatinv}
+\end{figure}
+
+\subsection{Experiment 4: the canonical failure case}
+
+The clearest demonstration that PINN failure is not about difficult physics is
+one-dimensional convection \cite{krishnapriyan2021},
+\begin{equation}
+u_t+\beta u_x=0,\quad u(x,0)=\sin x,\quad x\in[0,2\pi],\ \beta=30,
+\end{equation}
+whose solution $u=\sin(x-\beta t)$ is the initial profile translated. There is no
+shock, no stiffness and no singularity---and a vanilla PINN does not solve it.
+
+We hold the network ($4\times 64$, $\tanh$), the optimiser, the $4{,}000$
+collocation points and the $10{,}000$ iterations fixed, and add one repair at a time
+(Table~\ref{tab:ladder}, Fig.~\ref{fig:ladder}).
+
+\begin{table}[t]
+\caption{Convection at $\beta=30$: identical budget, one repair at a time}
+\label{tab:ladder}
+\centering
+\footnotesize
+\begin{tabular}{@{}clcc@{}}
+\toprule
+\# & Variant & rel.\ $L_2$ & gain \\
+\midrule
+1 & vanilla (soft IC $+$ soft BC) & $7.8\times10^{-1}$ & --- \\
+2 & $+$ gradient-norm balancing \cite{wang2021gradient} & $6.8\times10^{-1}$ & $1.1\times$ \\
+3 & $+$ hard periodic BC and hard IC & $1.0\times10^{0}$ & $0.8\times$ \\
+4 & $+$ Fourier features in $t$ \cite{tancik2020fourier} & $2.1\times10^{-1}$ & $3.7\times$ \\
+5 & $+$ causal weighting \cite{wang2024causality} & $1.9\times10^{-2}$ & $41\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{nb2_ladder.png}
+\caption{Each panel is the same network trained for the same number of iterations.
+Only the final two repairs---which address spectral bias and temporal causality---
+recover the travelling wave.}
+\label{fig:ladder}
+\end{figure}
+
+Three observations follow.
+
+First, the repair that dominated Section~\ref{sec:exp-hard}---hard
+constraints---contributes \emph{nothing} here; rung~3 sits at a relative error of
+$1.0$, the value obtained by predicting zero. \textbf{There is no single ``PINN
+pathology.''} In the oscillator the obstacle was constraint satisfaction; here it is
+the target's temporal spectrum and the absence of causal ordering in
+\eqref{eq:pinnloss}.
+
+Second, the two repairs that do work buy a factor of $41$ at \emph{zero} additional
+cost: no larger network, no longer run.
+
+Third, and most important for practice, Fig.~\ref{fig:losserr} plots the final
+training residual against the true error across the five variants. They are not
+monotonically related. A practitioner monitoring only the training loss cannot
+distinguish rung~3 from rung~5.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{nb2_loss_vs_error.png}
+\caption{Low training loss does not imply a correct solution. The residual is driven
+to zero \emph{at the collocation points}.}
+\label{fig:losserr}
+\end{figure}
+
+\subsection{Failure as overfitting: the 2026 re-reading}
+
+Fig.~\ref{fig:losserr} is not a curiosity; it is the empirical core of a recent
+reinterpretation. Andersen and Matsubara \cite{andersen2026overfitting} argue that
+PINN failure modes are \emph{overfitting} rather than optimisation pathologies: the
+residual is minimised on the collocation points and is large everywhere else, train
+and test residuals diverge at exactly the moment of failure, and standard
+regularisation removes the failures. Their remedy---extending double
+back-propagation regularisation across the PDE loss terms---reaches
+state-of-the-art accuracy with up to $23\times$ fewer collocation points.
+
+If this reading holds, a good deal of the class-\clsB{} and class-\clsC{} toolbox is
+better understood as implicit regularisation than as optimisation repair, which is a
+usefully different way to think about what to try next.
+
+\subsection{A practitioner's checklist}
+
+Consolidating the above with the recommendations of \cite{wang2023expert}:
+
+\begin{enumerate}
+\item \textbf{Non-dimensionalise} the equation and the domain before anything else.
+\item \textbf{Impose what you can impose exactly} (class \clsB{}); every constraint
+moved out of the loss is a weight you no longer have to tune.
+\item \textbf{Never hand-tune $\lambda_\bullet$} if a balancing scheme is available
+\cite{wang2021gradient,wang2022ntk,mcclenny2023sapinn}.
+\item \textbf{Respect causality} for evolution equations, by causal weights
+\eqref{eq:causal} or by time-marching.
+\item \textbf{Match the architecture to the spectrum}: Fourier features for
+oscillatory targets \cite{tancik2020fourier}; PirateNets if depth is needed
+\cite{wang2024piratenets}.
+\item \textbf{Finish with L-BFGS} after Adam.
+\item \textbf{Validate against something other than the training loss.}
+\end{enumerate}
+
+\section{A reality check}
+\label{sec:reality}
+
+The most useful recent contribution to this field is arguably not a method but a
+benchmark. PINNacle \cite{hao2024pinnacle} evaluates roughly ten PINN variants over
+more than twenty PDEs spanning complex geometry, multi-scale behaviour,
+nonlinearity and high dimension. Its conclusion is stated plainly: \emph{``the
+overall performance of PINNs is not yet on par with traditional numerical
+methods,''} and on the harder end of the suite, \emph{``when systems have higher
+dimensions or longer time spans, all methods fail to solve.''} No variant dominates
+across problem families.
+
+This should not be read as a refutation. It is a statement about \emph{which
+problem} PINNs are good at, and the forward problem is not it. The properties that
+justify the machinery are:
+
+\begin{itemize}
+\item \textbf{inverse problems and data assimilation}, where the alternative is an
+outer loop around a solver (Section~\ref{sec:exp-inverse});
+\item \textbf{sparse, noisy, irregularly sampled data}, where the residual acts as a
+physical prior;
+\item \textbf{mesh-free and high-dimensional domains}, where meshing is the
+bottleneck;
+\item \textbf{differentiability}, when the model must sit inside a larger
+gradient-based pipeline---which is the subject of the next section.
+\end{itemize}
+
+\section{Operator learning}
+\label{sec:operators}
+
+We trained a DeepONet and a compact FNO to map a coefficient field $a(x)$ to the
+solution of $-(a u')'=1$ on $(0,1)$ with homogeneous Dirichlet conditions, over
+$900$ training coefficient fields drawn as $\exp(\mathrm{GP})+0.2$. On $200$ unseen
+fields the DeepONet reaches a mean relative $L_2$ error of about $3.9\%$ with
+$27$k parameters, and the FNO about $1.4\%$ with $59$k---the FNO's home
+territory being exactly this: a uniform grid and smooth fields
+(Fig.~\ref{fig:ops}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{nb3_operators.png}
+\caption{Operator learning on unseen coefficient fields. Top: predictions against
+the finite-volume reference. Bottom: error distributions, the data-scaling curve,
+and the worst case.}
+\label{fig:ops}
+\end{figure}
+
+The speed claim requires care. On a batch of $200$ problems the naive dense linear
+solve used to generate the data takes ${\sim}670$\,ms and the trained DeepONet
+${\sim}1.5$\,ms, a factor of roughly $450$. Against a \emph{tridiagonal} (Thomas)
+solve---the baseline any numerical-methods course would teach, at ${\sim}8$\,ms---the
+advantage collapses to a \emph{single-digit} factor, and it is purchased with a few
+percent of error and an offline training cost.
+\textbf{On this problem no serious practitioner would use the network.}
+
+The genuine arguments for class \clsF{} are therefore structural rather than
+numerical:
+\begin{enumerate}
+\item \textbf{amortisation}---inference cost is independent of the cost of the
+underlying solver, so the case strengthens monotonically as one solve becomes more
+expensive and as more solves are required;
+\item \textbf{differentiability} of $\partial u/\partial a$ for outer design,
+control and assimilation loops;
+\item \textbf{label-free training} via physics-informed operator learning
+\cite{wang2021pideeponet}.
+\end{enumerate}
+
+A speed-up reported against a badly chosen baseline is not a result. We flag this
+because it is common in the applied literature.
+
+\section{Case study: a differentiable wildfire model}
+\label{sec:wildfire}
+
+\subsection{Motivation and provenance}
+
+The final experiment is drawn from the author's wildfire-spread project, built on
+the Canadian Fire Spread Dataset \cite{barber2024cfsds}. Its architecture is a
+class-\clsE{} system:
+
+\begin{center}
+\footnotesize
+rasters $\rightarrow$ ResNet-101 $+$ ASPP $+$ FPN $\rightarrow$
+$(\alpha,v_x,v_y,R,\sigma)$ maps $\rightarrow$ differentiable
+reaction--diffusion cellular automaton $\rightarrow$ burn scar
+\end{center}
+
+with a composite loss of intersection-over-union, burnt-area trajectory and a
+physics penalty. The physics is a \emph{layer}, not a penalty: the network never
+observes the parameter fields it produces, and gradients are propagated through
+every explicit-Euler step of the solver back into the convolution weights.
+
+The continuum model behind it is the Boussinesq system---heat conduction, advection
+by fire-induced flow, Arrhenius combustion, radiative and convective losses,
+buoyancy---discretised on hexagonal prisms with a staggered finite-volume scheme and
+a projection method for the pressure. The CA layer is its two-dimensional surrogate
+on a burnt-fraction field $u\in[0,1]$:
+\begin{equation}
+\frac{\partial u}{\partial t}=\nabla\!\cdot\!(\alpha\nabla u)-\nabla\!\cdot\!(\mathbf{v}u)
++R\,u(1-u)-\sigma u,
+\label{eq:rd}
+\end{equation}
+with diffusivity $\alpha$, drift $\mathbf v$ from wind and slope, logistic reaction
+$R$ and suppression $\sigma$. The implementation uses upwind advection for
+stability and clips $(\alpha,\mathbf v)$ into the CFL region of explicit Euler---a
+detail that matters, because it means the network's outputs are \emph{projected onto
+the stability region of the discretisation} before the solver sees them.
+
+\subsection{A reproducible miniature}
+
+To make the mechanism verifiable we rebuilt it at seminar scale: $48\times48$ cells
+at $60$\,m, $25$ Euler steps, $32$ training and $8$ test scenes with synthetic
+environmental rasters, and---crucially---\emph{known ground-truth parameter fields},
+which real data can never provide. The parameter network is a four-layer dilated CNN
+with the same output activations as the original (softplus for $\alpha$ and $R$,
+$\tanh$ scaled by $v_{\max}$ for velocity, sigmoid for $\sigma$), so physical
+admissibility is enforced by construction. The rollout is a \texttt{jax.lax.scan},
+which keeps the entire $25$-step simulation inside one compiled program and
+differentiable end to end.
+
+\subsection{Result}
+
+Supervised \emph{only} by burn scars at four times, the network recovers the hidden
+reaction-rate field $R(x,y)$ with a correlation of $0.90$ against a ground truth it
+never observed (Fig.~\ref{fig:fire}). Perimeter agreement is more modest---mean
+intersection-over-union $0.46$, and strongly bimodal, with several test fires at
+$0.7$--$0.9$ and two essentially failing. With $32$ synthetic scenes and $350$
+iterations and no tuning, the object of interest here is the mechanism, not the
+number.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{nb3_wildfire.png}
+\caption{Class-\clsE{} inversion. Top: the CNN's inputs, the hidden reaction-rate
+field, and what was recovered from burn scars alone. Middle: predicted perimeter
+(orange) against truth (dark). Bottom: training, pixel-wise agreement, per-scene
+IoU, and the residual map.}
+\label{fig:fire}
+\end{figure}
+
+\subsection{A negative result: identifiability}
+\label{sec:identifiability}
+
+Asking the same architecture to infer all three latent fields changes the picture
+sharply (Fig.~\ref{fig:ident}). $R$ is still recovered (correlation $0.94$), but
+$\alpha$ comes back \emph{anti-correlated} with the truth ($-0.40$) and $\sigma$ is
+unstable across configurations ($-0.07$ and $+0.42$)---not reliably recovered at all.
+And the predicted burn scars are not merely as good, they are \emph{better}: mean IoU
+rises from $0.46$ to $0.62$ as more latent freedom is granted. The extra freedom buys
+a closer fit to the observable using parameter fields that are physically
+meaningless.
+
+This is not a tuning failure. A reaction--diffusion front travels at speed
+$\sim 2\sqrt{\alpha R}$, so burn perimeters constrain the \emph{product}, not the
+factors; and over a $25$-step horizon the suppression term leaves almost no
+signature. The inverse problem is structurally non-identifiable, and no
+architecture, loss weight or quantity of data removes it---only more informative
+observations (front-arrival times, temperature, a longer horizon) or a stronger
+prior.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{nb3_identifiability.png}
+\caption{Identifiability. Left: correlation between recovered and true fields as more
+of them are made unknown. Right: the scar fit \emph{improves} as the recovered physics
+deteriorates---a model can be increasingly right about the observable and increasingly
+wrong about the physics.}
+\label{fig:ident}
+\end{figure}
+
+The general lesson is worth stating explicitly, because it applies far beyond
+wildfire modelling: \textbf{a physically parameterised latent space is not
+automatically a physically meaningful one.} If interpretability of the recovered
+parameters is part of a system's claimed value, identifiability must be demonstrated
+rather than assumed.
+
+\subsection{The same physics, from the other side}
+
+Vogiatzoglou et al.\ \cite{vogiatzoglou2025wildfire} attack wildfire spreading with
+a class-\clsA{} PINN. Their model evolves temperature $T$ and endothermic and
+exothermic fuel fractions $E,X$,
+\begin{align}
+\partial_t T &= \alpha_1(D\nabla^2T-\mathbf{u}\!\cdot\!\nabla T)
+ -\alpha_2 E r_e-\alpha_3 X r_x-\alpha_4 U(T-T_a),\nonumber\\
+\partial_t E &= -E r_e,\qquad \partial_t X = -X r_x,
+\end{align}
+with Arrhenius reaction rates, and a residual loss identifies the dispersion
+coefficient $D$, the mean gaseous velocity $\mathbf{u}$ and the thermal-loss
+coefficient $U$. They report accurate recovery of nominal parameters, robustness to
+$15\%$ perturbation, and validation against thermal imagery of the 2002 Troy Fire---
+at a cost of roughly four CPU-hours for the 1D case and eleven for the 2D case,
+\emph{per fire}.
+
+The contrast is instructive, and Table~\ref{tab:contrast} summarises it. The two are
+complementary: a class-\clsA{} PINN calibrates a handful of global constants for one
+well-instrumented fire; a class-\clsE{} differentiable solver predicts spatially
+varying fields for a new, unseen fire in a single forward pass. Naming which of the
+two a system is---and being explicit about what each buys---is most of what separates
+a clear description of a physics-informed model from a vague one.
+
+\begin{table}[t]
+\caption{Two routes to the same physics}
+\label{tab:contrast}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{2.1cm}p{2.4cm}p{2.6cm}@{}}
+\toprule
+& \textbf{Class \clsA{} PINN} \cite{vogiatzoglou2025wildfire} & \textbf{Class \clsE{} solver} (this work) \\
+\midrule
+network outputs & the solution $T,E,X$ & the PDE coefficients \\
+physics lives in & a loss term & a layer \\
+PDE satisfied & approximately, at collocation points & exactly, by the discretisation \\
+unknowns & a few global constants & spatially varying fields \\
+new scene & retrain (hours) & one forward pass \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Open problems}
+
+\begin{itemize}
+\item \textbf{Error bounds.} Classical solvers come with convergence theory. PINNs
+largely do not; \cite{wang2024piratenets} proves that training-error convergence
+implies solution convergence for second-order linear elliptic and parabolic
+operators, but the general picture is open.
+\item \textbf{When to stop.} Fig.~\ref{fig:losserr} shows the training loss is not a
+reliable progress signal. A cheap, reliable, solution-independent diagnostic remains
+missing.
+\item \textbf{Optimisation.} Adam plus L-BFGS remains the default, but the loss
+landscape of \eqref{eq:pinnloss} is known to be badly conditioned
+\cite{krishnapriyan2021}.
+\item \textbf{Scale.} \cite{hao2024pinnacle} reports that all evaluated methods fail
+on high-dimensional or long-horizon systems. Separable and decomposed formulations
+\cite{cho2023spinn,jagtap2020xpinn} are the most promising directions.
+\item \textbf{Identifiability.} Section~\ref{sec:identifiability} suggests it should
+be a reported quantity in any inverse physics-informed system, not an afterthought.
+\item \textbf{Foundation models for PDEs.} Whether a single pre-trained operator can
+transfer across equation families is an active and unresolved question.
+\end{itemize}
+
+\section{Conclusion}
+
+``Physics-informed'' names a design decision, not a method. Across the experiments
+reported here the physics entered through the loss, through the architecture, through
+the training schedule, and through a differentiable solver---and the failure modes,
+the costs and the regimes of usefulness were different in every case. Hard
+constraints bought three orders of magnitude on one problem and nothing on another.
+An inverse problem was solved from sixty noisy points, and the same code was wrecked
+by a single loss weight. An operator network was several hundred times faster than
+a badly chosen baseline and only a few times faster than a fair one. A differentiable
+solver recovered a hidden physical field from burn scars---and, asked for three
+fields, returned two that were meaningless while predicting the observable
+\emph{better}.
+
+The engineering question is therefore never ``should I use a PINN.'' It is
+\textbf{where in the pipeline does the physics belong, and what does putting it there
+cost?}
+
+\section*{Reproducibility}
+
+All experiments are released as three annotated JAX notebooks
+(\texttt{01\_vanilla\_pinn}, \texttt{02\_pinn\_failure\_and\_fixes},
+\texttt{03\_operators\_and\_differentiable\_physics}), built on JAX \cite{jax2018}
+and Equinox \cite{kidger2021equinox}. Every figure in this review is produced by
+those notebooks. All ground truth is analytic or generated in-notebook; no external
+dataset is required, and every experiment runs on a laptop CPU.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

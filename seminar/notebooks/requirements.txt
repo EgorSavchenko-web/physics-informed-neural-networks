@@ -1,0 +1,8 @@
+# Seminar 1 — Physics-Informed Neural Networks
+# CPU-only; everything in the three notebooks runs without a GPU.
+jax[cpu]>=0.4.30
+equinox>=0.11
+optax>=0.2
+matplotlib>=3.7
+numpy>=1.24
+scipy>=1.10

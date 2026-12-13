@@ -1,4 +1,15 @@
-# Lagaris-type PINN for First-Order ODE
+# Physics-informed neural networks
+
+| Part | Contents |
+|---|---|
+| [Seminar and JAX experiments](seminar/) | Forward and inverse PINNs, failure modes, neural operators, and differentiable physics, with a literature review and presentation. |
+| [Minimal Lagaris-style solver](Lagaris-type%20PINN%20for%20First-Order%20ODE.py) | A four-parameter NumPy example solving a first-order ODE with a hard initial condition. |
+
+The sections below describe the original minimal solver. The [seminar README](seminar/README.md) documents the newer experiments.
+
+---
+
+## Lagaris-type PINN for First-Order ODE
 
 This repository contains a minimal Python implementation of a **Physics-Informed Neural Network (PINN)** for solving a first-order ordinary differential equation (ODE) using the method proposed by Lagaris, Likas, and Fotiadis in their 1998 paper.
 
